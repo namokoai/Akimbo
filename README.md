@@ -15,7 +15,7 @@ Anonymous is a privacy-first chat and QnA app. The production runtime is a Cloud
 
 - Global public rooms. Messages are stored in D1 for 24 hours, and a Durable Object broadcasts room events over WebSockets.
 - Random one-to-one chat. Waiting users are coordinated by a Durable Object; transcripts are not persisted. Adult accounts can choose exact target ranges from 18–120 (for example 40–40 or 40–66); Juvenile accounts can still start matching within 13–17. Both participants' selected ranges are checked in both directions. Teen accounts never match with adult accounts.
-- Email/password and email OTP sign-in; these remain locked until the required secrets and public Turnstile key are configured.
+- Username/password accounts with no email address, email verification, OTP, Resend, or Turnstile dependency. Passwords are PBKDF2-hashed; sessions use secure HttpOnly cookies and CSRF protection.
 - Anonymous QnA, answers, votes, bookmarks, ownership-aware edit/delete.
 - Block, mute, report, notifications, admin report moderation and account suspension.
 - Cyan/black space UI, fixed mobile chat composer, visible global cooldown countdown, three-state random chat flow, PWA shell.
@@ -42,18 +42,14 @@ The Akimbo D1 database is initialized from the included migrations. Its applicat
 
 ## Required Worker secrets and variables
 
-Set these in Cloudflare Dashboard → Workers & Pages → `private` → Settings → Variables and Secrets. Mark values in the Secret column as **Secret**, not plain text.
+Set these in Cloudflare Dashboard → Workers & Pages → `akimbo` → Settings → Variables and Secrets.
 
 | Name | Type | Purpose |
 |---|---|---|
-| `APP_SECRET` | Secret | HMAC session and OTP signing key. Use a cryptographically random value of at least 32 characters and keep it stable. |
-| `TURNSTILE_SECRET` | Secret | Server-side Turnstile Siteverify key. |
-| `RESEND_API_KEY` | Secret | Sends email OTP using Resend. |
-| `TURNSTILE_SITE_KEY` | Variable | Public Turnstile site key rendered in the browser. |
-| `MAIL_FROM` | Variable | Verified sender, e.g. `Anonymous <no-reply@your-domain>`. |
-| `ADMIN_EMAILS` | Variable | Comma-separated administrator email addresses. |
+| `APP_SECRET` | Secret | HMAC session signing key and privacy-preserving auth rate-limit key. Use a cryptographically random value of at least 32 characters and keep it stable. |
+| `ADMIN_USERNAMES` | Variable | Optional comma-separated usernames that should receive admin role. |
 
-`APP_ENV=production` and `RANDOM_CHAT_ENABLED=true` are already set in the Worker configuration. Do not put real secret values in this repository, `.env`, workflow files, or chat messages. Account creation, login and OTP deliberately fail closed until the required settings exist.
+`APP_ENV=production` and `RANDOM_CHAT_ENABLED=true` are already set in the Worker configuration. No email provider, email sender, OTP, or Turnstile configuration is required.
 
 ### GitHub Actions deployment
 
