@@ -622,6 +622,7 @@ export default {
       env.DB.prepare("DELETE FROM public_messages WHERE expires_at <= datetime('now')").run(),
       env.DB.prepare("DELETE FROM sessions WHERE expires_at <= datetime('now')").run(),
       env.DB.prepare("DELETE FROM otp_tokens WHERE expires_at <= datetime('now') OR consumed_at IS NOT NULL").run(),
+      env.DB.prepare("DELETE FROM auth_attempts WHERE window_started_at < datetime('now','-1 day')").run(),
       env.DB.prepare("DELETE FROM notifications WHERE created_at < datetime('now','-90 days')").run(),
     ]));
   },
