@@ -1,7 +1,7 @@
 # Operational notes
 
 ## Secrets
-Use Cloudflare's Worker Settings → Variables and Secrets. Secret values are not tracked in Git and must not be entered into source/config files. Keep `APP_SECRET` stable after accounts are created; rotating it invalidates active sessions and OTP signatures.
+Use Cloudflare's Worker Settings → Variables and Secrets. Secret values are not tracked in Git and must not be entered into source/config files. Keep `APP_SECRET` stable after accounts are created; rotating it invalidates active sessions. Configure `ADMIN_USERNAMES` as a plain variable if moderator/admin access is needed. The app does not require email, Resend, OTP, or Turnstile.
 
 ## D1 migration lifecycle
 D1 schema changes live in `worker/private/migrations`. Apply local migrations before local tests and apply remote migrations explicitly before a production deployment. Never use a local DB as proof that the remote D1 database has the schema.
@@ -17,11 +17,10 @@ The `RandomMatchmaker` SQLite Durable Object is deliberately a single coordinati
 A waiting socket is removed by normal WebSocket close handling. Match messages exist only in the active socket session and are not written to D1.
 
 ## Public room lifecycle
-Public messages are persisted to D1 with `expires_at` 24 hours after creation. A 15-minute scheduled trigger removes expired messages, expired sessions/OTPs and stale notifications.
+Public messages are persisted to D1 with `expires_at` 24 hours after creation. A 15-minute scheduled trigger removes expired messages, expired sessions, old auth throttles and stale notifications.
 
 ## Before launch
-- Configure Turnstile and verify its server-side Siteverify path.
-- Configure a verified Resend sender and test OTP delivery.
-- Set the administrator email list and test admin escalation.
+- Verify username/password auth, registration/login throttles, session cookies and CSRF checks.
+- Set `ADMIN_USERNAMES` and test admin escalation.
 - Complete age assurance, privacy notice, retention policy, reporting escalation and operational contact.
 - Test Worker limits, WebSocket reconnect behavior, D1 schema, and DO migration in a staging environment.
