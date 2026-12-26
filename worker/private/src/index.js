@@ -1,14 +1,13 @@
 import { RoomHub, RandomMatchmaker } from './durable-objects.js';
 import {
   AGE_BANDS, ageBandForYears, canChooseTarget, isValidAgeYears, cookie, errorJson, hmac, json, normalizeAlias,
-  normalizeEmail, normalizeText, parseCookies, randomCode, randomId, randomToken,
-  readJson, validEmail, hashPassword, verifyPassword,
+  normalizeUsername, normalizeText, parseCookies, randomCode, randomId, randomToken,
+  readJson, hashPassword, verifyPassword,
 } from './core.js';
 
 export { RoomHub, RandomMatchmaker };
 
 const SESSION_SECONDS = 60 * 60 * 24 * 30;
-const OTP_SECONDS = 10 * 60;
 const PUBLIC_MESSAGE_SECONDS = 60 * 60 * 24;
 const MAX_BODY_BYTES = 16 * 1024;
 
@@ -72,7 +71,7 @@ async function currentUser(request, env) {
   if (!token || !env.APP_SECRET || env.APP_SECRET.length < 32) return null;
   const tokenHash = await hmac(token, env.APP_SECRET);
   const row = await env.DB.prepare(
-    `SELECT u.id,u.email,u.display_name,u.age_band,u.age_years,u.role,u.status
+    `SELECT u.id,u.email,u.username,u.display_name,u.age_band,u.age_years,u.role,u.status
      FROM sessions s JOIN users u ON u.id=s.user_id
      WHERE s.token_hash=? AND s.expires_at > datetime('now') LIMIT 1`
   ).bind(tokenHash).first();
@@ -86,42 +85,20 @@ async function requireUser(request, env) {
 }
 
 function secretReadiness(env) {
-  return {
-    appSecret: Boolean(env.APP_SECRET && env.APP_SECRET.length >= 32),
-    turnstile: Boolean(env.TURNSTILE_SECRET && env.TURNSTILE_SITE_KEY),
-    email: Boolean(env.RESEND_API_KEY && env.MAIL_FROM),
-  };
+  return { appSecret: Boolean(env.APP_SECRET && env.APP_SECRET.length >= 32) };
 }
 
-async function verifyTurnstile(request, env, token) {
-  const readiness = secretReadiness(env);
-  if (!readiness.turnstile || !token) return false;
-  const form = new FormData();
-  form.set('secret', env.TURNSTILE_SECRET);
-  form.set('response', token);
-  const remoteIp = request.headers.get('CF-Connecting-IP');
-  if (remoteIp) form.set('remoteip', remoteIp);
-  try {
-    const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body: form });
-    const result = await response.json();
-    return result.success === true;
-  } catch { return false; }
-}
-
-async function sendOtpEmail(env, email, code) {
-  if (!env.RESEND_API_KEY || !env.MAIL_FROM) throw new Error('EMAIL_NOT_CONFIGURED');
-  const response = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      from: env.MAIL_FROM,
-      to: [email],
-      subject: 'Kode masuk Anonymous',
-      text: `Kode masuk lo: ${code}\n\nKode berlaku 10 menit. Jangan bagikan kode ini ke siapa pun.`,
-      html: `<div style="font-family:Arial,sans-serif;color:#eafcff;background:#07111c;padding:28px"><h2>Masuk ke Anonymous</h2><p>Kode masuk lo:</p><div style="font-size:32px;font-weight:700;letter-spacing:8px;color:#47e8f5">${code}</div><p>Kode ini berlaku 10 menit. Jangan bagikan ke siapa pun.</p></div>`,
-    }),
-  });
-  if (!response.ok) throw new Error('EMAIL_SEND_FAILED');
+async function checkAuthRateLimit(request, env, action, identity) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const bucket = await hmac(`auth:${action}:${ip}:${identity}`, env.APP_SECRET);
+  await env.DB.prepare(
+    `INSERT INTO auth_attempts (bucket,attempts,window_started_at) VALUES (?,1,datetime('now'))
+     ON CONFLICT(bucket) DO UPDATE SET
+       attempts=CASE WHEN window_started_at <= datetime('now','-15 minutes') THEN 1 ELSE attempts+1 END,
+       window_started_at=CASE WHEN window_started_at <= datetime('now','-15 minutes') THEN datetime('now') ELSE window_started_at END`
+  ).bind(bucket).run();
+  const row = await env.DB.prepare('SELECT attempts FROM auth_attempts WHERE bucket=?').bind(bucket).first();
+  return Number(row?.attempts || 0) <= (action === 'register' ? 5 : 10);
 }
 
 async function createSession(request, env, user) {
@@ -141,6 +118,7 @@ async function createSession(request, env, user) {
 function publicUser(user) {
   return {
     id: user.id,
+    username: user.username || null,
     alias: user.display_name,
     ageBand: user.age_band,
     ageYears: Number.isInteger(user.age_years) ? user.age_years : null,
@@ -150,8 +128,8 @@ function publicUser(user) {
 }
 
 async function ensureAdmin(user, env) {
-  const emails = String(env.ADMIN_EMAILS || '').split(/[;,\s]+/).map(normalizeEmail).filter(Boolean);
-  if (!emails.includes(normalizeEmail(user.email)) || user.role === 'admin') return user;
+  const names = String(env.ADMIN_USERNAMES || '').split(/[;,\\s]+/).map(normalizeUsername).filter(Boolean);
+  if (!names.includes(normalizeUsername(user.username)) || user.role === 'admin') return user;
   await env.DB.prepare(`UPDATE users SET role='admin',updated_at=datetime('now') WHERE id=?`).bind(user.id).run();
   return { ...user, role: 'admin' };
 }
@@ -159,87 +137,45 @@ async function ensureAdmin(user, env) {
 async function authRegister(request, env) {
   const body = await bodyOf(request);
   if (body.__error) return failure(body.__error);
-  const email = normalizeEmail(body.email);
-  const alias = normalizeAlias(body.alias);
+  const username = normalizeUsername(body.username);
+  const alias = normalizeAlias(body.alias || username);
   const password = String(body.password || '');
   const ageYears = Number(body.ageYears);
   const ageBand = ageBandForYears(ageYears);
-  if (!validEmail(email)) return failure('Email-nya belum bener.');
+  if (!/^[a-z0-9_]{3,24}$/.test(username)) return failure('Username harus 3–24 karakter: huruf, angka, atau underscore.');
   if (alias.length < 2) return failure('Nama samaran minimal 2 karakter.');
   if (password.length < 10 || password.length > 128) return failure('Password minimal 10 karakter.');
   if (!ageBand) return failure('Umur harus angka bulat antara 13 dan 120 tahun.');
   if (!secretReadiness(env).appSecret) return failure('APP_SECRET belum dipasang di Worker Secrets.', 503, 'service_not_configured');
-  if (!secretReadiness(env).turnstile) return failure('Turnstile belum disetel. Tambahkan TURNSTILE_SECRET dan TURNSTILE_SITE_KEY dulu.', 503, 'anti_bot_not_configured');
-  if (!await verifyTurnstile(request, env, body.turnstileToken)) return failure('Verifikasi anti-bot gagal. Coba lagi.', 400, 'turnstile_failed');
-  const exists = await env.DB.prepare('SELECT id FROM users WHERE email=? LIMIT 1').bind(email).first();
-  if (exists) return failure('Email ini sudah punya akun. Coba masuk.', 409, 'email_exists');
+  if (!await checkAuthRateLimit(request, env, 'register', username)) return failure('Terlalu banyak percobaan daftar dari jaringan ini. Coba lagi 15 menit.', 429, 'auth_rate_limited');
+  const exists = await env.DB.prepare('SELECT id FROM users WHERE username=? COLLATE NOCASE LIMIT 1').bind(username).first();
+  if (exists) return failure('Username ini sudah dipakai. Pilih yang lain.', 409, 'username_exists');
   const id = randomId('usr_');
   const passwordHash = await hashPassword(password);
-  const role = String(env.ADMIN_EMAILS || '').split(/[;,\s]+/).map(normalizeEmail).includes(email) ? 'admin' : 'user';
+  const role = String(env.ADMIN_USERNAMES || '').split(/[;,\\s]+/).map(normalizeUsername).includes(username) ? 'admin' : 'user';
+  const internalEmail = `${username}@accounts.akimbo.invalid`;
   await env.DB.prepare(
-    `INSERT INTO users (id,email,display_name,password_hash,age_band,age_years,role,age_attested_at)
-     VALUES (?,?,?,?,?,?,?,datetime('now'))`
-  ).bind(id, email, alias, passwordHash, ageBand, ageYears, role).run();
-  const user = await env.DB.prepare('SELECT id,email,display_name,age_band,age_years,role,status FROM users WHERE id=?').bind(id).first();
+    `INSERT INTO users (id,email,username,display_name,password_hash,age_band,age_years,role,age_attested_at)
+     VALUES (?,?,?,?,?,?,?,?,datetime('now'))`
+  ).bind(id, internalEmail, username, alias, passwordHash, ageBand, ageYears, role).run();
+  const user = await env.DB.prepare('SELECT id,email,username,display_name,age_band,age_years,role,status FROM users WHERE id=?').bind(id).first();
   return createSession(request, env, user);
 }
 
 async function authLogin(request, env) {
   const body = await bodyOf(request);
   if (body.__error) return failure(body.__error);
-  const email = normalizeEmail(body.email);
+  const identity = String(body.username || '').trim().toLowerCase();
+  const username = normalizeUsername(identity);
   const password = String(body.password || '');
-  if (!validEmail(email) || !password) return failure('Isi email dan password dulu.');
+  if (!identity || !password) return failure('Isi username dan password dulu.');
   if (!secretReadiness(env).appSecret) return failure('APP_SECRET belum dipasang di Worker Secrets.', 503, 'service_not_configured');
-  if (!secretReadiness(env).turnstile) return failure('Turnstile belum disetel. Tambahkan TURNSTILE_SECRET dan TURNSTILE_SITE_KEY dulu.', 503, 'anti_bot_not_configured');
-  if (!await verifyTurnstile(request, env, body.turnstileToken)) return failure('Verifikasi anti-bot gagal. Coba lagi.', 400, 'turnstile_failed');
-  const user = await env.DB.prepare('SELECT id,email,display_name,password_hash,age_band,age_years,role,status FROM users WHERE email=? LIMIT 1').bind(email).first();
-  if (!user || user.status !== 'active' || !await verifyPassword(password, user.password_hash)) return failure('Email atau password nggak cocok.', 401, 'invalid_credentials');
+  if (!await checkAuthRateLimit(request, env, 'login', username || identity.slice(0, 64))) return failure('Terlalu banyak percobaan masuk. Coba lagi 15 menit.', 429, 'auth_rate_limited');
+  // Legacy accounts can still sign in with their old email; new accounts use username only.
+  const user = await env.DB.prepare('SELECT id,email,username,display_name,password_hash,age_band,age_years,role,status FROM users WHERE username=? COLLATE NOCASE OR email=? COLLATE NOCASE LIMIT 1').bind(username, identity).first();
+  if (!user || user.status !== 'active' || !await verifyPassword(password, user.password_hash)) return failure('Username atau password nggak cocok.', 401, 'invalid_credentials');
   const updatedUser = await ensureAdmin(user, env);
   return createSession(request, env, updatedUser);
-}
-
-async function otpRequest(request, env) {
-  const body = await bodyOf(request);
-  if (body.__error) return failure(body.__error);
-  const email = normalizeEmail(body.email);
-  if (!validEmail(email)) return failure('Email-nya belum bener.');
-  if (!secretReadiness(env).appSecret || !secretReadiness(env).email) return failure('Email OTP belum siap. Isi APP_SECRET, RESEND_API_KEY, dan MAIL_FROM di Worker Secrets.', 503, 'email_not_configured');
-  if (!secretReadiness(env).turnstile) return failure('Turnstile belum disetel.', 503, 'anti_bot_not_configured');
-  if (!await verifyTurnstile(request, env, body.turnstileToken)) return failure('Verifikasi anti-bot gagal.', 400, 'turnstile_failed');
-  const user = await env.DB.prepare('SELECT id FROM users WHERE email=? AND status=\'active\' LIMIT 1').bind(email).first();
-  if (!user) return failure('Akun belum ada. Buat akun dulu ya.', 404, 'account_not_found');
-  const recent = await env.DB.prepare(`SELECT COUNT(*) AS count FROM otp_tokens WHERE email=? AND created_at > datetime('now','-15 minutes')`).bind(email).first();
-  if (Number(recent?.count || 0) >= 3) return failure('Terlalu sering minta kode. Coba lagi 15 menit lagi.', 429, 'otp_rate_limited');
-  const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0');
-  const id = randomId('otp_');
-  const codeHash = await hmac(`${email}:${code}`, env.APP_SECRET);
-  await env.DB.prepare(`INSERT INTO otp_tokens (id,email,code_hash,purpose,expires_at) VALUES (?,?,?,'login',datetime('now','+10 minutes'))`).bind(id, email, codeHash).run();
-  try { await sendOtpEmail(env, email, code); }
-  catch { return failure('Email OTP gagal dikirim. Cek konfigurasi email Worker.', 502, 'email_send_failed'); }
-  return responseJson({ ok: true, message: 'Kode masuk udah dikirim. Cek email lo.' });
-}
-
-async function otpVerify(request, env) {
-  const body = await bodyOf(request);
-  if (body.__error) return failure(body.__error);
-  const email = normalizeEmail(body.email);
-  const code = String(body.code || '').replace(/\D/g, '');
-  if (!validEmail(email) || !/^\d{6}$/.test(code)) return failure('Email atau kode OTP belum valid.');
-  if (!secretReadiness(env).appSecret) return failure('APP_SECRET belum dipasang.', 503, 'service_not_configured');
-  const record = await env.DB.prepare(
-    `SELECT id,code_hash,attempts FROM otp_tokens WHERE email=? AND purpose='login' AND consumed_at IS NULL AND expires_at > datetime('now') ORDER BY created_at DESC LIMIT 1`
-  ).bind(email).first();
-  if (!record || Number(record.attempts) >= 5) return failure('Kode udah kedaluwarsa atau terlalu banyak percobaan.', 400, 'otp_expired');
-  const expected = await hmac(`${email}:${code}`, env.APP_SECRET);
-  if (expected !== record.code_hash) {
-    await env.DB.prepare('UPDATE otp_tokens SET attempts=attempts+1 WHERE id=?').bind(record.id).run();
-    return failure('Kode OTP nggak cocok.', 400, 'otp_invalid');
-  }
-  const user = await env.DB.prepare('SELECT id,email,display_name,age_band,age_years,role,status FROM users WHERE email=? AND status=\'active\' LIMIT 1').bind(email).first();
-  if (!user) return failure('Akun nggak ditemukan.', 404, 'account_not_found');
-  await env.DB.prepare('UPDATE otp_tokens SET consumed_at=datetime(\'now\') WHERE id=?').bind(record.id).run();
-  return createSession(request, env, await ensureAdmin(user, env));
 }
 
 async function apiSession(request) {
@@ -338,7 +274,7 @@ async function completeAccountAge(request, env, user) {
   if (!ageBand) return failure('Umur harus angka bulat antara 13 dan 120 tahun.');
   await env.DB.prepare("UPDATE users SET age_years=?,age_band=?,age_attested_at=datetime('now'),updated_at=datetime('now') WHERE id=? AND age_years IS NULL")
     .bind(ageYears, ageBand, user.id).run();
-  const updated = await env.DB.prepare('SELECT id,email,display_name,age_band,age_years,role,status FROM users WHERE id=?').bind(user.id).first();
+  const updated = await env.DB.prepare('SELECT id,email,username,display_name,age_band,age_years,role,status FROM users WHERE id=?').bind(user.id).first();
   return responseJson({ ok: true, user: publicUser(updated) });
 }
 
@@ -560,10 +496,10 @@ async function handleApi(request, env, ctx) {
     const readiness = secretReadiness(env);
     let database = false;
     try { await env.DB.prepare('SELECT 1 AS ok').first(); database = true; } catch { database = false; }
-    return responseJson({ ok: true, service: 'private', database, configured: readiness, now: new Date().toISOString() });
+    return responseJson({ ok: true, service: 'akimbo', database, configured: readiness, now: new Date().toISOString() });
   }
   if (method === 'GET' && path === '/api/config') {
-    return responseJson({ ok: true, turnstileSiteKey: env.TURNSTILE_SITE_KEY || null, randomChatEnabled: String(env.RANDOM_CHAT_ENABLED || 'false') === 'true' });
+    return responseJson({ ok: true, randomChatEnabled: String(env.RANDOM_CHAT_ENABLED || 'false') === 'true' });
   }
   if (method === 'GET' && path === '/api/session') return apiSession(request);
 
@@ -572,8 +508,6 @@ async function handleApi(request, env, ctx) {
 
   if (method === 'POST' && path === '/api/auth/register') return authRegister(request, env);
   if (method === 'POST' && path === '/api/auth/login') return authLogin(request, env);
-  if (method === 'POST' && path === '/api/auth/otp/request') return otpRequest(request, env);
-  if (method === 'POST' && path === '/api/auth/otp/verify') return otpVerify(request, env);
   if (method === 'POST' && path === '/api/auth/logout') {
     const token = parseCookies(request).anon_session;
     if (token && env.APP_SECRET) await env.DB.prepare('DELETE FROM sessions WHERE token_hash=?').bind(await hmac(token, env.APP_SECRET)).run();
@@ -688,6 +622,7 @@ export default {
       env.DB.prepare("DELETE FROM public_messages WHERE expires_at <= datetime('now')").run(),
       env.DB.prepare("DELETE FROM sessions WHERE expires_at <= datetime('now')").run(),
       env.DB.prepare("DELETE FROM otp_tokens WHERE expires_at <= datetime('now') OR consumed_at IS NOT NULL").run(),
+      env.DB.prepare("DELETE FROM auth_attempts WHERE window_started_at < datetime('now','-1 day')").run(),
       env.DB.prepare("DELETE FROM notifications WHERE created_at < datetime('now','-90 days')").run(),
     ]));
   },

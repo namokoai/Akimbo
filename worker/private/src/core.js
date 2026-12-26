@@ -8,6 +8,10 @@ export function normalizeEmail(value) {
   return String(value || '').trim().toLowerCase();
 }
 
+export function normalizeUsername(value) {
+  return String(value || '').trim().toLowerCase().replace(/^@/, '').replace(/[^a-z0-9_]/g, '').slice(0, 24);
+}
+
 export function normalizeAlias(value) {
   const alias = String(value || '').trim().replace(/[<>\u0000-\u001f]/g, '').replace(/\s+/g, ' ');
   return alias.slice(0, 24);

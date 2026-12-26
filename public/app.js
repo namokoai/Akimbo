@@ -7,7 +7,7 @@
     csrf: '', user: null, config: null, room: null, roomSocket: null,
     randomSocket: null, randomState: 'idle', partnerId: null,
     cooldownUntil: 0, cooldownTimer: null, cooldownTick: null,
-    renderedMessages: new Set(), qnaCurrent: null, captcha: {}, captchaReady: false,
+    renderedMessages: new Set(), qnaCurrent: null,
   };
 
   const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -51,7 +51,7 @@
   const scrollMessages = node => { if (node) node.scrollTop = node.scrollHeight; };
   const switchAuth = name => {
     $$('.auth-tab').forEach(el => el.classList.toggle('active', el.dataset.auth === name));
-    ['login','register','otp'].forEach(key => { $(`#${key}Form`).hidden = key !== name; });
+    ['login','register'].forEach(key => { $(`#${key}Form`).hidden = key !== name; });
     $('#authFeedback').textContent = '';
     $('#authFeedback').className = 'auth-feedback';
   };
@@ -64,7 +64,7 @@
     $('#profileLabel').textContent = user?.alias || 'Guest';
     $('#avatarInitial').textContent = (user?.alias || 'A').slice(0,1).toUpperCase();
     $('#accountGreeting').textContent = user ? user.alias : 'Masih jadi Guest';
-    $('#accountDescription').textContent = user ? `Akun ${user.ageLabel || ''}. Email tetap privat dan nggak ditampilin ke pengguna lain.` : 'Masuk atau bikin akun buat nyimpen QnA, blokir lintas perangkat, dan pakai random chat.';
+    $('#accountDescription').textContent = user ? `Akun ${user.ageLabel || ''}. Identitas login lo pakai username, bukan email.` : 'Masuk atau bikin akun buat nyimpen QnA, blokir lintas perangkat, dan pakai random chat.';
     $('#logoutButton').hidden = !user;
     $('#randomLoginHint').textContent = user ? `Masuk sebagai ${user.alias}. Tinggal atur umur yang mau ditemui.` : 'Masuk akun dulu buat mulai cari partner.';
     updateAgeOptions();
@@ -74,24 +74,7 @@
     $('#accountForms').hidden = Boolean(state.user);
     $('#logoutButton').hidden = !state.user;
     $('#completeAgeForm').hidden = !state.user || Number.isInteger(state.user.ageYears);
-    if (state.user) $('#accountDescription').textContent = `Email tetap privat. Umur akun: ${state.user.ageLabel || 'belum diisi'}.`;
-  };
-
-  // Turnstile widgets are rendered only after the public site key is available.
-  const turnstileToken = form => {
-    const id = state.captcha[form];
-    try { return id && window.turnstile ? window.turnstile.getResponse(id) : ''; } catch { return ''; }
-  };
-  const renderCaptcha = () => {
-    const siteKey = state.config?.turnstileSiteKey;
-    if (!siteKey || !window.turnstile || state.captchaReady) return;
-    ['login','register','otp'].forEach(key => {
-      const host = $(`#${key}Captcha`);
-      if (!host || state.captcha[key]) return;
-      host.innerHTML = '';
-      state.captcha[key] = window.turnstile.render(host, {sitekey:siteKey, theme:'dark', callback:() => {}, 'expired-callback':() => {}});
-    });
-    state.captchaReady = true;
+    if (state.user) $('#accountDescription').textContent = `Username: @${state.user.username || '—'}. Umur akun: ${state.user.ageLabel || 'belum diisi'}.`;
   };
 
   const ageRangeLabel = (min, max) => min === max ? `${min} tahun` : `${min}–${max} tahun`;
@@ -337,14 +320,22 @@
 
   // Auth actions.
   const formObject = form => Object.fromEntries(new FormData(form).entries());
-  const handleAuth = async (form, endpoint, extra={}) => {
-    const body={...formObject(form),...extra};
-    if (['register','login','otp'].includes(form.id.replace('Form',''))) body.turnstileToken=turnstileToken(form.id.replace('Form',''));
+  const handleAuth = async (form, endpoint) => {
+    const body = formObject(form);
     try {
-      const result=await api(endpoint,{method:'POST',body});
-      if (result.user) { setUser(result.user); authFeedback('Berhasil masuk. Gas lanjut.','success'); toast('Berhasil masuk!'); setView('public'); await loadRooms(); }
+      const result = await api(endpoint, { method: 'POST', body });
+      if (result.user) {
+        setUser(result.user);
+        authFeedback('Berhasil masuk. Gas lanjut.', 'success');
+        toast('Berhasil masuk!');
+        setView('public');
+        await loadRooms();
+      }
       return result;
-    } catch(err) { authFeedback(err.message,'error'); throw err; }
+    } catch (err) {
+      authFeedback(err.message, 'error');
+      throw err;
+    }
   };
 
   // Event wiring.
@@ -388,8 +379,7 @@
   $$('.auth-tab').forEach(el=>el.addEventListener('click',()=>switchAuth(el.dataset.auth)));
   $('#loginForm').addEventListener('submit',async event=>{event.preventDefault();try{await handleAuth(event.currentTarget,'/api/auth/login');}catch{}});
   $('#registerForm').addEventListener('submit',async event=>{event.preventDefault();try{await handleAuth(event.currentTarget,'/api/auth/register');}catch{}});
-  $('#requestOtp').addEventListener('click',async()=>{const email=$('#otpForm [name=email]').value.trim();try{await api('/api/auth/otp/request',{method:'POST',body:{email,turnstileToken:turnstileToken('otp')}});authFeedback('Kode dikirim. Cek inbox atau folder spam.','success');}catch(err){authFeedback(err.message,'error');}});
-  $('#otpForm').addEventListener('submit',async event=>{event.preventDefault();try{await handleAuth(event.currentTarget,'/api/auth/otp/verify');}catch{}});
+
   $('#completeAgeForm').addEventListener('submit',async event=>{
     event.preventDefault();
     const ageYears=Number($('#completeAgeInput').value);
@@ -436,11 +426,10 @@
 
   const boot = async () => {
     try { const session=await api('/api/session');state.csrf=session.csrf||''; } catch {}
-    try { state.config=await api('/api/config'); } catch { state.config={randomChatEnabled:false,turnstileSiteKey:null}; }
+    try { state.config=await api('/api/config'); } catch { state.config={randomChatEnabled:false}; }
     try { const me=await api('/api/me');setUser(me.user); } catch { setUser(null); }
     await loadRooms(); await joinRoom('LOBBY');
     if (location.hash) setView(location.hash.slice(1));
-    const watchCaptcha=()=>{if(window.turnstile)renderCaptcha();else setTimeout(watchCaptcha,300);}; watchCaptcha();
     if ('serviceWorker' in navigator && location.protocol==='https:') navigator.serviceWorker.register('/sw.js').catch(()=>{});
   };
   boot();
