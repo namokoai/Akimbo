@@ -68,7 +68,7 @@ Requirements: Node.js 22.5+.
 cd worker/private
 npm install
 cp .dev.vars.example .dev.vars
-npx wrangler d1 migrations apply private-anonymous-db --local
+npx wrangler d1 migrations apply akimbo-db --local
 npm run dev
 ```
 
@@ -80,7 +80,7 @@ After Wrangler is authenticated to the Cloudflare account:
 
 ```bash
 cd worker/private
-npx wrangler d1 migrations apply private-anonymous-db --remote --config wrangler.jsonc
+npx wrangler d1 migrations apply akimbo-db --remote --config wrangler.jsonc
 npx wrangler deploy --config wrangler.jsonc
 ```
 
