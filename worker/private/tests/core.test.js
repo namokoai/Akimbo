@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AGE_BANDS, ageBandForYears, canChooseTarget, isSameSafeCohort, targetAcceptsAge, canPairAgeTargets, normalizeAlias, normalizeText, validEmail, hashPassword, verifyPassword, randomToken, randomCode } from '../src/core.js';
+import { AGE_BANDS, ageBandForYears, canChooseTarget, isSameSafeCohort, targetAcceptsAge, canPairAgeTargets, normalizeAlias, normalizeUsername, normalizeText, validEmail, hashPassword, verifyPassword, randomToken, randomCode } from '../src/core.js';
 
 test('exact ages derive safe cohorts and support custom Adult ranges', () => {
   assert.deepEqual(Object.keys(AGE_BANDS), ['teen_13_17','adult_18_25','adult_26_plus']);
@@ -27,6 +27,8 @@ test('exact ages derive safe cohorts and support custom Adult ranges', () => {
 
 test('input normalization and validation', () => {
   assert.equal(normalizeAlias('  A\n<lice>  '), 'Alice');
+  assert.equal(normalizeUsername(' @My Name! '), 'myname');
+  assert.equal(normalizeUsername('USER_123'), 'user_123');
   assert.equal(normalizeText('  hi\u0000 there  ', 10), 'hi there');
   assert.equal(validEmail('person@example.com'), true);
   assert.equal(validEmail('bad@'), false);
