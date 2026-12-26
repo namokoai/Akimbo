@@ -1,7 +1,7 @@
 import { RoomHub, RandomMatchmaker } from './durable-objects.js';
 import {
   AGE_BANDS, ageBandForYears, canChooseTarget, isValidAgeYears, cookie, errorJson, hmac, json, normalizeAlias,
-  normalizeEmail, normalizeUsername, normalizeText, parseCookies, randomCode, randomId, randomToken,
+  normalizeUsername, normalizeText, parseCookies, randomCode, randomId, randomToken,
   readJson, hashPassword, verifyPassword,
 } from './core.js';
 
